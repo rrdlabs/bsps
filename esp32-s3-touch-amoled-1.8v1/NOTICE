@@ -1,0 +1,8 @@
+This product includes software derived from the Waveshare ESP32 components
+(https://github.com/waveshareteam/Waveshare-ESP32-components), specifically the
+BSP at bsp/esp32_s3_touch_amoled_1_8, which is licensed under the Apache License,
+Version 2.0.
+
+The SH8601 panel driver is provided at build time by the managed component
+waveshare/esp_lcd_sh8601, and the FT5x06 touch driver by
+espressif/esp_lcd_touch_ft5x06. Their respective licenses apply.
