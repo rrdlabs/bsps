@@ -3,6 +3,7 @@ dependencies:
   esp_codec_dev:
     public: true
     version: "~1.5"
+  joltwallet/littlefs: "^1.14.8"
   esp_io_expander_tca9554:
     public: true
     version: "^2"
@@ -13,18 +14,22 @@ dependencies:
     version: "^2"
   lvgl/lvgl: ">=8,<10"
   waveshare/esp_lcd_sh8601: "*"
+  waveshare/qmi8658: "^2.0.1"
+  waveshare/pcf85063a: "^2.0.0"
 
 description: >-
   Self-contained Board Support Package (BSP) for the Waveshare
   ESP32-S3-Touch-AMOLED-1.8 (V1) board: 368x448 SH8601 QSPI AMOLED,
   FT3168/FT5x06 capacitive touch, TCA9554 IO expander, ES8311 codec,
-  AXP2101 PMU and 1-bit SDMMC microSD.
+  AXP2101 PMU, PCF85063A RTC, QMI8658 IMU and 1-bit SDMMC microSD.
 tags:
   - bsp
   - amoled
   - esp32s3
   - sh8601
   - ft5x06
+  - rtc
+  - imu
 targets:
   - esp32s3
 url: https://www.waveshare.com/esp32-s3-touch-amoled-1.8.htm

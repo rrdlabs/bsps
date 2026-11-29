@@ -1,4 +1,20 @@
 #pragma once
+/**************************************************************************************************
+ *  BSP-ESP32-S3-TOUCH-AMOLED-1.8 Version 1 Board Support Package.      Version: 0.1.1
+ * ------------------------------------------------------------------
+ * [ This bsp is a customized bsp based on the official Waveshare BSP, ]
+ * [ with certain modifications and optimizations to enhance performance and compatibility. ]
+ * [ This BSP is also packaged to be drop-in ready for any esp-idf project, quickly enabling]
+ * [ board component functionality.  ]
+ * [ FEATURES: ]
+ * [ -------------]
+ * [ + SH8601 QSPI Amoled Panel Drivers ]
+ * [  L_ Brightness Fix on init / No more black panel after init ]
+ * [  L_ DMA support for LVGL 9 / DMA Accelerated drawing to panel ]
+ * [  L_ Always On Display (AOD) support for low power mode w/ pixel shift burn-in prevention.]
+ *
+ *
+ **************************************************************************************************/
 
 #include "sdkconfig.h"
 #include "driver/gpio.h"
@@ -25,7 +41,8 @@
 #define BSP_CAPS_AUDIO_SPEAKER  1
 #define BSP_CAPS_AUDIO_MIC      1
 #define BSP_CAPS_SDCARD         1
-#define BSP_CAPS_IMU            0
+#define BSP_CAPS_IMU            1
+#define BSP_CAPS_RTC            1
 
 /**************************************************************************************************
  *  Pinout (Waveshare ESP32-S3-Touch-AMOLED-1.8, hardware revision V1)
@@ -328,6 +345,37 @@ void bsp_display_unlock(void);
  * @param[in] rotation Angle of the display rotation
  */
 void bsp_display_rotate(lv_display_t *disp, lv_disp_rotation_t rotation);
+
+/**
+ * @brief Enable AOD burn-in prevention for an app-selected content container
+ *
+ * The container is shifted through a sequence of offsets up to 2 pixels from
+ * its original position, changing once per minute. The app controls which
+ * items are included by placing its AOD content under this container.
+ *
+ * The caller must hold the LVGL lock. The container must remain valid and
+ * must not be managed by a layout while AOD is enabled. Call
+ * bsp_display_aod_disable() before deleting the container.
+ *
+ * This function does not change display brightness.
+ *
+ * @param[in] content_root LVGL container holding the app's AOD content
+ * @return
+ *      - ESP_OK                On success
+ *      - ESP_ERR_INVALID_ARG   content_root is NULL
+ *      - ESP_ERR_INVALID_STATE Display is not initialized or AOD is already enabled
+ *      - ESP_ERR_NO_MEM        Could not create the shift timer
+ */
+esp_err_t bsp_display_aod_enable(lv_obj_t *content_root);
+
+/**
+ * @brief Disable AOD burn-in prevention and restore the container position
+ *
+ * The caller must hold the LVGL lock. Safe to call when AOD is already disabled.
+ *
+ * @return ESP_OK
+ */
+esp_err_t bsp_display_aod_disable(void);
 #endif // BSP_CONFIG_NO_GRAPHIC_LIB == 0
 
 #ifdef __cplusplus

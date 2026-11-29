@@ -76,6 +76,30 @@ menu "Board Support Package (ESP32-S3-Touch-AMOLED-1.8)"
 
     menu "Display"
 
+        config BSP_DISPLAY_AOD_BRIGHTNESS
+            int "AOD display brightness (%)"
+            default 10
+            range 1 100
+            help
+                SH8601 brightness used in AOD mode. The application remains
+                responsible for selecting the displayed AOD content.
+
+        config BSP_DISPLAY_AOD_LOW_BATTERY_THRESHOLD
+            int "Low-battery threshold for recommended AOD brightness (%)"
+            default 20
+            range 1 100
+            help
+                Battery percentage at or below which the battery-aware AOD
+                helper recommends the low-battery brightness.
+
+        config BSP_DISPLAY_AOD_LOW_BATTERY_BRIGHTNESS
+            int "Recommended AOD brightness at low battery (%)"
+            default 5
+            range 1 100
+            help
+                Brightness recommendation returned when battery percentage is
+                at or below the configured low-battery threshold.
+
         config BSP_LCD_RGB_BOUNCE_BUFFER_HEIGHT
             int "RGB bounce buffer height"
             default 8
@@ -148,6 +172,95 @@ menu "Board Support Package (ESP32-S3-Touch-AMOLED-1.8)"
                 Upper bound that esp_lvgl_port will sleep between LVGL timers.
 
     endmenu
+
+    config BSP_POWER_MANAGEMENT
+        bool "Enable ESP-IDF dynamic frequency scaling and light sleep"
+        default y
+        select PM_ENABLE
+        select FREERTOS_USE_TICKLESS_IDLE
+        select ULP_COPROC_ENABLED
+        select ULP_COPROC_TYPE_RISCV
+        help
+            Enable ESP-IDF power management and tickless idle. AOD uses
+            automatic light sleep when the system is idle. Deep sleep can be
+            enabled separately for BSP_PWR_SLEEP.
+
+    config BSP_POWER_SLEEP_GRACE_SECONDS
+        int "Light-sleep grace period before extended sleep"
+        default 300
+        range 60 3600
+        depends on BSP_POWER_MANAGEMENT
+        help
+            Time to wait in light sleep before optionally entering deep sleep.
+            If deep sleep is disabled, the BSP remains in light sleep after
+            this grace period until the BOOT button wakes it.
+
+    config BSP_POWER_DEEP_SLEEP
+        bool "Enable deep sleep after the light-sleep grace period"
+        default n
+        depends on BSP_POWER_MANAGEMENT
+        help
+            When enabled, BSP_PWR_SLEEP starts the ULP battery monitor and
+            enters deep sleep after the configured light-sleep grace period.
+            When disabled (default), the BSP remains in light sleep until BOOT
+            wakes the device.
+
+    config BSP_POWER_LOW_BATTERY_THRESHOLD
+        int "Runtime low-battery shutdown threshold (%)"
+        default 10
+        range 1 50
+        depends on BSP_POWER_MANAGEMENT
+        help
+            When runtime battery monitoring is started, notify the application
+            and request shutdown at or below this battery percentage, unless
+            the PMU reports that VBUS is connected or the battery is charging.
+
+    config BSP_POWER_BATTERY_MONITOR_INTERVAL_SECONDS
+        int "Runtime battery monitor interval"
+        default 60
+        range 5 3600
+        depends on BSP_POWER_MANAGEMENT
+        help
+            Number of seconds between AXP2101 battery telemetry samples while
+            the runtime battery monitor is running.
+
+    config BSP_POWER_BATTERY_SAVER
+        bool "Enable runtime 85% battery charge cap"
+        default n
+        depends on BSP_POWER_MANAGEMENT
+        help
+            When the runtime battery monitor is started, disable AXP2101
+            charging at or above 85% actual battery charge and resume charging
+            at or below 80%. User-facing battery percentage is remapped so
+            actual 85% is reported as 100%. This option is disabled by default.
+
+    config BSP_POWER_BACKUP_BATTERY_CHARGER
+        bool "Enable AXP2101 rechargeable backup-cell charger"
+        default n
+        depends on BSP_POWER_MANAGEMENT
+        help
+            Enables the AXP2101 100 uA backup-cell charger with 3.0 V
+            termination during BSP power initialization. Enable this only when
+            a supported rechargeable ML/LIR backup cell is installed. Never
+            enable it with a non-rechargeable CR coin cell.
+
+    config BSP_POWER_ULP_SAMPLE_INTERVAL_SECONDS
+        int "ULP battery sample interval"
+        default 60
+        range 10 3600
+        depends on BSP_POWER_DEEP_SLEEP
+        help
+            Interval between AXP2101 battery percentage readings while in deep
+            sleep.
+
+    config BSP_POWER_ULP_LOW_BATTERY_THRESHOLD
+        int "ULP low-battery wake threshold (%)"
+        default 5
+        range 1 50
+        depends on BSP_POWER_DEEP_SLEEP
+        help
+            Wake the main CPU from deep sleep when the AXP2101 battery
+            percentage is at or below this value.
 
     config BSP_I2S_NUM
         int "I2S peripheral index"

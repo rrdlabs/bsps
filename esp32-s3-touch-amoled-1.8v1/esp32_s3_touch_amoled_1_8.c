@@ -20,6 +20,7 @@
  */
 
 #include <assert.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -27,6 +28,7 @@
 #include "esp_log.h"
 #include "esp_check.h"
 #include "esp_heap_caps.h"
+#include "esp_rom_sys.h"
 
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_io.h"
@@ -50,6 +52,7 @@
 #include "esp_codec_dev_defaults.h"
 
 #include "bsp/esp32_s3_touch_amoled_1_8.h"
+#include "bsp/audio.h"
 #include "bsp/display.h"
 #include "bsp/touch.h"
 #include "bsp_err_check.h"
@@ -64,10 +67,42 @@ sdmmc_card_t *bsp_sdcard = NULL; // Global uSD card handler
 static esp_lcd_touch_handle_t tp = NULL;
 static esp_lcd_panel_handle_t panel_handle = NULL; // LCD panel handle
 static esp_lcd_panel_io_handle_t io_handle = NULL;
+static lv_display_t *display_handle = NULL;
+static int display_brightness_percent = -1;
+static bool display_is_enabled = false;
+static bool display_is_sleeping = false;
+static lv_disp_rotation_t display_rotation = LV_DISP_ROT_NONE;
+
+#define BSP_DISPLAY_AOD_SHIFT_INTERVAL_MS (60 * 1000)
+#define BSP_DISPLAY_AOD_SHIFT_COUNT       9
+
+static lv_timer_t *aod_shift_timer = NULL;
+static lv_obj_t *aod_content_root = NULL;
+static int32_t aod_content_x = 0;
+static int32_t aod_content_y = 0;
+static uint8_t aod_shift_index = 0;
+
+static const int8_t aod_shift_offsets[BSP_DISPLAY_AOD_SHIFT_COUNT][2] = {
+    { 2,  0},
+    { 2,  2},
+    { 0,  2},
+    {-2,  2},
+    {-2,  0},
+    {-2, -2},
+    { 0, -2},
+    { 2, -2},
+    { 0,  0},
+};
 
 static i2s_chan_handle_t i2s_tx_chan = NULL;
 static i2s_chan_handle_t i2s_rx_chan = NULL;
 static const audio_codec_data_if_t *i2s_data_if = NULL; /* Codec data interface */
+static esp_codec_dev_handle_t speaker_codec_dev = NULL;
+static esp_codec_dev_handle_t microphone_codec_dev = NULL;
+static bool speaker_mute_saved = false;
+static bool speaker_mute_saved_valid = false;
+static bool speaker_codec_mute_saved_valid = false;
+static int speaker_amp_level_saved = 0;
 
 #define BSP_I2S_GPIO_CFG       \
     {                          \
@@ -134,8 +169,12 @@ esp_err_t bsp_i2c_init(void)
 
 esp_err_t bsp_i2c_deinit(void)
 {
+    if (!i2c_initialized || i2c_handle == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
     BSP_ERROR_CHECK_RETURN_ERR(i2c_del_master_bus(i2c_handle));
     i2c_initialized = false;
+    i2c_handle = NULL;
     return ESP_OK;
 }
 
@@ -172,7 +211,8 @@ esp_err_t bsp_spiffs_mount(void)
     if (ret_val != ESP_OK) {
         ESP_LOGE(TAG, "Failed to get SPIFFS partition information (%s)", esp_err_to_name(ret_val));
     } else {
-        ESP_LOGI(TAG, "Partition size: total: %d, used: %d", total, used);
+        ESP_LOGI(TAG, "Partition size: total: %u, used: %u",
+                 (unsigned)total, (unsigned)used);
     }
 
     return ret_val;
@@ -190,6 +230,10 @@ esp_err_t bsp_spiffs_unmount(void)
  **************************************************************************************************/
 esp_err_t bsp_sdcard_mount(void)
 {
+    if (bsp_sdcard != NULL) {
+        return ESP_OK;
+    }
+
     const esp_vfs_fat_sdmmc_mount_config_t mount_config = {
 #ifdef CONFIG_BSP_SD_FORMAT_ON_MOUNT_FAIL
         .format_if_mount_failed = true,
@@ -229,7 +273,14 @@ esp_err_t bsp_sdcard_mount(void)
 
 esp_err_t bsp_sdcard_unmount(void)
 {
-    return esp_vfs_fat_sdcard_unmount(BSP_SD_MOUNT_POINT, bsp_sdcard);
+    if (bsp_sdcard == NULL) {
+        return ESP_OK;
+    }
+    esp_err_t ret = esp_vfs_fat_sdcard_unmount(BSP_SD_MOUNT_POINT, bsp_sdcard);
+    if (ret == ESP_OK) {
+        bsp_sdcard = NULL;
+    }
+    return ret;
 }
 
 /**************************************************************************************************
@@ -243,11 +294,20 @@ esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config)
         /* Audio was initialized before */
         return ESP_OK;
     }
+    if (i2s_tx_chan != NULL || i2s_rx_chan != NULL || i2s_data_if != NULL) {
+        ESP_LOGE(TAG, "Audio initialization is in a partial state");
+        return ESP_ERR_INVALID_STATE;
+    }
 
     /* Setup I2S peripheral */
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(CONFIG_BSP_I2S_NUM, I2S_ROLE_MASTER);
     chan_cfg.auto_clear = true; // Auto clear the legacy data in the DMA buffer
-    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &i2s_tx_chan, &i2s_rx_chan));
+    esp_err_t ret = i2s_new_channel(&chan_cfg, &i2s_tx_chan, &i2s_rx_chan);
+    if (ret != ESP_OK) {
+        i2s_tx_chan = NULL;
+        i2s_rx_chan = NULL;
+        return ret;
+    }
 
     /* Setup I2S channels */
     const i2s_std_config_t std_cfg_default = BSP_I2S_DUPLEX_MONO_CFG(22050);
@@ -257,13 +317,30 @@ esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config)
     }
 
     if (i2s_tx_chan != NULL) {
-        ESP_ERROR_CHECK(i2s_channel_init_std_mode(i2s_tx_chan, p_i2s_cfg));
-        ESP_ERROR_CHECK(i2s_channel_enable(i2s_tx_chan));
+        ret = i2s_channel_init_std_mode(i2s_tx_chan, p_i2s_cfg);
+        if (ret == ESP_OK) {
+            ret = i2s_channel_enable(i2s_tx_chan);
+        }
     }
 
-    if (i2s_rx_chan != NULL) {
-        ESP_ERROR_CHECK(i2s_channel_init_std_mode(i2s_rx_chan, p_i2s_cfg));
-        ESP_ERROR_CHECK(i2s_channel_enable(i2s_rx_chan));
+    if (ret == ESP_OK && i2s_rx_chan != NULL) {
+        ret = i2s_channel_init_std_mode(i2s_rx_chan, p_i2s_cfg);
+        if (ret == ESP_OK) {
+            ret = i2s_channel_enable(i2s_rx_chan);
+        }
+    }
+    if (ret != ESP_OK) {
+        if (i2s_rx_chan != NULL) {
+            (void)i2s_channel_disable(i2s_rx_chan);
+            (void)i2s_del_channel(i2s_rx_chan);
+            i2s_rx_chan = NULL;
+        }
+        if (i2s_tx_chan != NULL) {
+            (void)i2s_channel_disable(i2s_tx_chan);
+            (void)i2s_del_channel(i2s_tx_chan);
+            i2s_tx_chan = NULL;
+        }
+        return ret;
     }
 
     audio_codec_i2s_cfg_t i2s_cfg = {
@@ -272,21 +349,37 @@ esp_err_t bsp_audio_init(const i2s_std_config_t *i2s_config)
         .rx_handle = i2s_rx_chan,
     };
     i2s_data_if = audio_codec_new_i2s_data(&i2s_cfg);
-
+    if (i2s_data_if == NULL) {
+        (void)i2s_channel_disable(i2s_rx_chan);
+        (void)i2s_del_channel(i2s_rx_chan);
+        (void)i2s_channel_disable(i2s_tx_chan);
+        (void)i2s_del_channel(i2s_tx_chan);
+        i2s_rx_chan = NULL;
+        i2s_tx_chan = NULL;
+        return ESP_ERR_NO_MEM;
+    }
     return ESP_OK;
 }
 
 esp_codec_dev_handle_t bsp_audio_codec_speaker_init(void)
 {
-    if (i2s_data_if == NULL) {
-        /* Initialize I2C */
-        ESP_ERROR_CHECK(bsp_i2c_init());
-        /* Configure I2S peripheral and Power Amplifier */
-        ESP_ERROR_CHECK(bsp_audio_init(NULL));
+    if (speaker_codec_dev != NULL) {
+        return speaker_codec_dev;
     }
-    assert(i2s_data_if);
+
+    if (i2s_data_if == NULL) {
+        if (bsp_i2c_init() != ESP_OK || bsp_audio_init(NULL) != ESP_OK) {
+            return NULL;
+        }
+    }
+    if (i2s_data_if == NULL || i2c_handle == NULL) {
+        return NULL;
+    }
 
     const audio_codec_gpio_if_t *gpio_if = audio_codec_new_gpio();
+    if (gpio_if == NULL) {
+        return NULL;
+    }
 
     audio_codec_i2c_cfg_t i2c_cfg = {
         .port = BSP_I2C_NUM,
@@ -294,7 +387,10 @@ esp_codec_dev_handle_t bsp_audio_codec_speaker_init(void)
         .bus_handle = i2c_handle,
     };
     const audio_codec_ctrl_if_t *i2c_ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
-    assert(i2c_ctrl_if);
+    if (i2c_ctrl_if == NULL) {
+        audio_codec_delete_gpio_if(gpio_if);
+        return NULL;
+    }
 
     esp_codec_dev_hw_gain_t gain = {
         .pa_voltage = 5.0,
@@ -315,27 +411,125 @@ esp_codec_dev_handle_t bsp_audio_codec_speaker_init(void)
         .hw_gain = gain,
     };
     const audio_codec_if_t *es8311_dev = es8311_codec_new(&es8311_cfg);
-    assert(es8311_dev);
+    if (es8311_dev == NULL) {
+        audio_codec_delete_ctrl_if(i2c_ctrl_if);
+        audio_codec_delete_gpio_if(gpio_if);
+        return NULL;
+    }
 
     esp_codec_dev_cfg_t codec_dev_cfg = {
         .dev_type = ESP_CODEC_DEV_TYPE_IN_OUT,
         .codec_if = es8311_dev,
         .data_if = i2s_data_if,
     };
-    return esp_codec_dev_new(&codec_dev_cfg);
+    speaker_codec_dev = esp_codec_dev_new(&codec_dev_cfg);
+    if (speaker_codec_dev == NULL) {
+        audio_codec_delete_codec_if(es8311_dev);
+        audio_codec_delete_ctrl_if(i2c_ctrl_if);
+        audio_codec_delete_gpio_if(gpio_if);
+    }
+    return speaker_codec_dev;
+}
+
+esp_err_t bsp_audio_power_save(bool enable)
+{
+    if (enable) {
+        if (speaker_mute_saved_valid) {
+            return ESP_OK;
+        }
+
+        bool was_muted = false;
+        bool codec_was_open = speaker_codec_dev != NULL;
+        if (codec_was_open) {
+            int codec_ret = esp_codec_dev_get_out_mute(speaker_codec_dev, &was_muted);
+            if (codec_ret == ESP_CODEC_DEV_WRONG_STATE) {
+                codec_was_open = false;
+            } else if (codec_ret != ESP_CODEC_DEV_OK) {
+                return ESP_FAIL;
+            }
+        }
+        speaker_amp_level_saved = gpio_get_level(BSP_POWER_AMP_IO);
+        esp_err_t gpio_ret = gpio_set_direction(BSP_POWER_AMP_IO, GPIO_MODE_OUTPUT);
+        if (gpio_ret != ESP_OK) {
+            return gpio_ret;
+        }
+        speaker_mute_saved = was_muted;
+        speaker_codec_mute_saved_valid = codec_was_open;
+        if (codec_was_open && !was_muted &&
+            esp_codec_dev_set_out_mute(speaker_codec_dev, true) != 0) {
+            (void)gpio_set_level(BSP_POWER_AMP_IO, speaker_amp_level_saved);
+            speaker_codec_mute_saved_valid = false;
+            return ESP_FAIL;
+        }
+        gpio_ret = gpio_set_level(BSP_POWER_AMP_IO, 0);
+        if (gpio_ret != ESP_OK) {
+            if (codec_was_open && !was_muted) {
+                (void)esp_codec_dev_set_out_mute(speaker_codec_dev, false);
+            }
+            speaker_codec_mute_saved_valid = false;
+            return gpio_ret;
+        }
+        speaker_mute_saved_valid = true;
+        return ESP_OK;
+    }
+
+    if (!speaker_mute_saved_valid) {
+        return ESP_OK;
+    }
+    if (speaker_codec_mute_saved_valid && speaker_codec_dev != NULL) {
+        int codec_ret = esp_codec_dev_set_out_mute(speaker_codec_dev, speaker_mute_saved);
+        if (codec_ret != ESP_CODEC_DEV_OK && codec_ret != ESP_CODEC_DEV_WRONG_STATE) {
+            return ESP_FAIL;
+        }
+    }
+    esp_err_t gpio_ret = gpio_set_level(BSP_POWER_AMP_IO, speaker_amp_level_saved);
+    if (gpio_ret != ESP_OK) {
+        return gpio_ret;
+    }
+
+    speaker_mute_saved_valid = false;
+    speaker_codec_mute_saved_valid = false;
+    return ESP_OK;
+}
+
+esp_err_t bsp_audio_standby(void)
+{
+    esp_err_t codec_ret = ESP_OK;
+    if (speaker_codec_dev != NULL && esp_codec_dev_close(speaker_codec_dev) != 0) {
+        codec_ret = ESP_FAIL;
+    }
+    if (microphone_codec_dev != NULL && esp_codec_dev_close(microphone_codec_dev) != 0) {
+        codec_ret = ESP_FAIL;
+    }
+    speaker_mute_saved_valid = false;
+    speaker_codec_mute_saved_valid = false;
+
+    ESP_RETURN_ON_ERROR(gpio_set_direction(BSP_POWER_AMP_IO, GPIO_MODE_OUTPUT),
+                        TAG, "Configure speaker amplifier shutdown GPIO failed");
+    ESP_RETURN_ON_ERROR(gpio_set_level(BSP_POWER_AMP_IO, 0),
+                        TAG, "Disable speaker amplifier failed");
+    return codec_ret;
 }
 
 esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void)
 {
-    if (i2s_data_if == NULL) {
-        /* Initialize I2C */
-        ESP_ERROR_CHECK(bsp_i2c_init());
-        /* Configure I2S peripheral and Power Amplifier */
-        ESP_ERROR_CHECK(bsp_audio_init(NULL));
+    if (microphone_codec_dev != NULL) {
+        return microphone_codec_dev;
     }
-    assert(i2s_data_if);
+
+    if (i2s_data_if == NULL) {
+        if (bsp_i2c_init() != ESP_OK || bsp_audio_init(NULL) != ESP_OK) {
+            return NULL;
+        }
+    }
+    if (i2s_data_if == NULL || i2c_handle == NULL) {
+        return NULL;
+    }
 
     const audio_codec_gpio_if_t *gpio_if = audio_codec_new_gpio();
+    if (gpio_if == NULL) {
+        return NULL;
+    }
 
     audio_codec_i2c_cfg_t i2c_cfg = {
         .port = BSP_I2C_NUM,
@@ -343,7 +537,10 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void)
         .bus_handle = i2c_handle,
     };
     const audio_codec_ctrl_if_t *i2c_ctrl_if = audio_codec_new_i2c_ctrl(&i2c_cfg);
-    assert(i2c_ctrl_if);
+    if (i2c_ctrl_if == NULL) {
+        audio_codec_delete_gpio_if(gpio_if);
+        return NULL;
+    }
 
     esp_codec_dev_hw_gain_t gain = {
         .pa_voltage = 5.0,
@@ -365,14 +562,114 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void)
     };
 
     const audio_codec_if_t *es8311_dev = es8311_codec_new(&es8311_cfg);
-    assert(es8311_dev);
+    if (es8311_dev == NULL) {
+        audio_codec_delete_ctrl_if(i2c_ctrl_if);
+        audio_codec_delete_gpio_if(gpio_if);
+        return NULL;
+    }
 
     esp_codec_dev_cfg_t codec_es8311_dev_cfg = {
         .dev_type = ESP_CODEC_DEV_TYPE_IN,
         .codec_if = es8311_dev,
         .data_if = i2s_data_if,
     };
-    return esp_codec_dev_new(&codec_es8311_dev_cfg);
+    microphone_codec_dev = esp_codec_dev_new(&codec_es8311_dev_cfg);
+    if (microphone_codec_dev == NULL) {
+        audio_codec_delete_codec_if(es8311_dev);
+        audio_codec_delete_ctrl_if(i2c_ctrl_if);
+        audio_codec_delete_gpio_if(gpio_if);
+    }
+    return microphone_codec_dev;
+}
+
+esp_err_t bsp_audio_set_volume(int volume_percent)
+{
+    if (volume_percent < 0 || volume_percent > 100) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    esp_codec_dev_handle_t speaker = bsp_audio_codec_speaker_init();
+    if (speaker == NULL) {
+        return ESP_FAIL;
+    }
+    int current_volume = 0;
+    int volume_state = esp_codec_dev_get_out_vol(speaker, &current_volume);
+    if (volume_state == ESP_CODEC_DEV_OK) {
+        return esp_codec_dev_set_out_vol(speaker, volume_percent) == ESP_CODEC_DEV_OK
+                   ? ESP_OK
+                   : ESP_FAIL;
+    }
+    if (volume_state != ESP_CODEC_DEV_WRONG_STATE) {
+        return ESP_FAIL;
+    }
+
+    esp_codec_dev_sample_info_t sample_info = {
+        .bits_per_sample = 16,
+        .channel = 1,
+        .sample_rate = 22050,
+    };
+    if (esp_codec_dev_open(speaker, &sample_info) != ESP_CODEC_DEV_OK) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    esp_err_t result = esp_codec_dev_set_out_vol(speaker, volume_percent) == ESP_CODEC_DEV_OK
+                           ? ESP_OK
+                           : ESP_FAIL;
+    if (esp_codec_dev_close(speaker) != ESP_CODEC_DEV_OK && result == ESP_OK) {
+        result = ESP_FAIL;
+    }
+    return result;
+}
+
+esp_err_t bsp_audio_play_tone(uint32_t frequency_hz, uint32_t duration_ms)
+{
+    if (frequency_hz < 50 || frequency_hz > 10000 ||
+        duration_ms == 0 || duration_ms > 3000) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_codec_dev_handle_t speaker = bsp_audio_codec_speaker_init();
+    if (speaker == NULL) {
+        return ESP_FAIL;
+    }
+
+    esp_codec_dev_sample_info_t sample_info = {
+        .bits_per_sample = 16,
+        .channel = 1,
+        .sample_rate = 22050,
+    };
+    if (esp_codec_dev_open(speaker, &sample_info) != ESP_CODEC_DEV_OK) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t result = ESP_OK;
+    int16_t samples[256];
+    const uint32_t total_samples = (22050U * duration_ms) / 1000U;
+    uint32_t sample_index = 0;
+    float phase = 0.0f;
+    const float phase_increment = 6.28318530718f * (float)frequency_hz / 22050.0f;
+    while (sample_index < total_samples) {
+        uint32_t count = total_samples - sample_index;
+        if (count > sizeof(samples) / sizeof(samples[0])) {
+            count = sizeof(samples) / sizeof(samples[0]);
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            samples[i] = (int16_t)(sinf(phase) * 4096.0f);
+            phase += phase_increment;
+            if (phase >= 6.28318530718f) {
+                phase -= 6.28318530718f;
+            }
+        }
+        if (esp_codec_dev_write(speaker, samples, (int)(count * sizeof(samples[0]))) !=
+            ESP_CODEC_DEV_OK) {
+            result = ESP_FAIL;
+            break;
+        }
+        sample_index += count;
+    }
+
+    if (esp_codec_dev_close(speaker) != ESP_CODEC_DEV_OK && result == ESP_OK) {
+        result = ESP_FAIL;
+    }
+    return result;
 }
 
 /**************************************************************************************************
@@ -387,8 +684,7 @@ esp_codec_dev_handle_t bsp_audio_codec_microphone_init(void)
 
 esp_err_t bsp_display_brightness_init(void)
 {
-    bsp_display_brightness_set(50);
-    return ESP_OK;
+    return bsp_display_brightness_set(50);
 }
 
 esp_err_t bsp_display_brightness_set(int brightness_percent)
@@ -410,7 +706,80 @@ esp_err_t bsp_display_brightness_set(int brightness_percent)
     lcd_cmd <<= 8;
     lcd_cmd |= 0x02 << 24;
     uint8_t param = brightness;
-    return esp_lcd_panel_io_tx_param(io_handle, lcd_cmd, &param, 1);
+    esp_err_t ret = esp_lcd_panel_io_tx_param(io_handle, lcd_cmd, &param, 1);
+    if (ret == ESP_OK) {
+        display_brightness_percent = brightness_percent;
+    }
+    return ret;
+}
+
+esp_err_t bsp_display_get_status(bsp_display_status_t *status)
+{
+    if (status == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    *status = (bsp_display_status_t) {
+        .initialized = panel_handle != NULL,
+        .enabled = display_is_enabled,
+        .sleeping = display_is_sleeping,
+        .aod_shift_enabled = aod_shift_timer != NULL,
+        .brightness_percent = display_brightness_percent,
+        .rotation = (uint8_t)display_rotation,
+    };
+    return ESP_OK;
+}
+
+esp_err_t bsp_display_set_enabled(bool enabled)
+{
+    if (panel_handle == NULL) {
+        ESP_LOGE(TAG, "Panel handle is not initialized");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t ret = esp_lcd_panel_disp_on_off(panel_handle, enabled);
+    if (ret == ESP_OK) {
+        display_is_enabled = enabled;
+        if (enabled) {
+            display_is_sleeping = false;
+        }
+    }
+    return ret;
+}
+
+esp_err_t bsp_display_enter_sleep(void)
+{
+    if (panel_handle == NULL || io_handle == NULL) {
+        ESP_LOGE(TAG, "Panel handle is not initialized");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel_handle, false),
+                        TAG, "Turn off SH8601 failed");
+    const uint32_t sleep_in_cmd = 0x10 | (0x02 << 24);
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_io_tx_param(io_handle, sleep_in_cmd, NULL, 0),
+                        TAG, "Send SH8601 sleep-in command failed");
+    esp_rom_delay_us(120 * 1000);
+    display_is_enabled = false;
+    display_is_sleeping = true;
+    return ESP_OK;
+}
+
+esp_err_t bsp_display_exit_sleep(void)
+{
+    if (panel_handle == NULL) {
+        ESP_LOGE(TAG, "Panel handle is not initialized");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel_handle), TAG, "Reinitialize SH8601 failed");
+    esp_rom_delay_us(120 * 1000);
+    esp_err_t ret = esp_lcd_panel_disp_on_off(panel_handle, true);
+    if (ret == ESP_OK) {
+        display_is_enabled = true;
+        display_is_sleeping = false;
+    }
+    return ret;
 }
 
 esp_err_t bsp_display_backlight_off(void)
@@ -466,6 +835,8 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel_handle), TAG, "Initialize SH8601 panel failed");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel_handle, true),
                         TAG, "Turn on SH8601 display failed");
+    display_is_enabled = true;
+    display_is_sleeping = false;
 
     if (ret_panel) {
         *ret_panel = panel_handle;
@@ -605,6 +976,68 @@ static lv_display_t *bsp_display_lcd_init(void)
     return lvgl_port_add_disp_rgb(&disp_cfg, &rgb_cfg);
 }
 
+static void bsp_display_aod_shift_cb(lv_timer_t *timer)
+{
+    (void)timer;
+
+    aod_shift_index = (aod_shift_index + 1) % BSP_DISPLAY_AOD_SHIFT_COUNT;
+    lv_obj_set_pos(aod_content_root,
+                   aod_content_x + aod_shift_offsets[aod_shift_index][0],
+                   aod_content_y + aod_shift_offsets[aod_shift_index][1]);
+}
+
+esp_err_t bsp_display_aod_enable(lv_obj_t *content_root)
+{
+    if (display_handle == NULL) {
+        ESP_LOGE(TAG, "Display must be initialized before enabling AOD");
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (content_root == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (aod_shift_timer != NULL) {
+        ESP_LOGE(TAG, "AOD is already enabled");
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    aod_content_x = lv_obj_get_x(content_root);
+    aod_content_y = lv_obj_get_y(content_root);
+    aod_content_root = content_root;
+    aod_shift_index = 0;
+    aod_shift_timer = lv_timer_create(bsp_display_aod_shift_cb,
+                                      BSP_DISPLAY_AOD_SHIFT_INTERVAL_MS, NULL);
+    if (aod_shift_timer == NULL) {
+        aod_content_root = NULL;
+        ESP_LOGE(TAG, "Failed to create AOD shift timer");
+        return ESP_ERR_NO_MEM;
+    }
+
+    lv_obj_set_pos(aod_content_root,
+                   aod_content_x + aod_shift_offsets[aod_shift_index][0],
+                   aod_content_y + aod_shift_offsets[aod_shift_index][1]);
+    return ESP_OK;
+}
+
+esp_err_t bsp_display_aod_disable(void)
+{
+    if (aod_shift_timer != NULL) {
+#if LVGL_VERSION_MAJOR >= 9
+        lv_timer_delete(aod_shift_timer);
+#else
+        lv_timer_del(aod_shift_timer);
+#endif
+        aod_shift_timer = NULL;
+    }
+
+    if (aod_content_root != NULL) {
+        lv_obj_set_pos(aod_content_root, aod_content_x, aod_content_y);
+        aod_content_root = NULL;
+    }
+
+    aod_shift_index = 0;
+    return ESP_OK;
+}
+
 static lv_indev_t *bsp_display_indev_init(lv_display_t *disp)
 {
     /* FT5x06 occasionally fails its first I2C probe after a cold reset.
@@ -664,6 +1097,7 @@ lv_display_t *bsp_display_start_with_config(const bsp_display_cfg_t *cfg)
     BSP_ERROR_CHECK_RETURN_NULL(lvgl_port_init(&cfg->lvgl_port_cfg));
 
     BSP_NULL_CHECK(disp = bsp_display_lcd_init(), NULL);
+    display_handle = disp;
 
     disp_indev = bsp_display_indev_init(disp);
     if (disp_indev == NULL) {
@@ -683,6 +1117,9 @@ lv_indev_t *bsp_display_get_input_dev(void)
 void bsp_display_rotate(lv_display_t *disp, lv_disp_rotation_t rotation)
 {
     lv_disp_set_rotation(disp, rotation);
+    if (disp == display_handle) {
+        display_rotation = rotation;
+    }
 }
 
 bool bsp_display_lock(uint32_t timeout_ms)
